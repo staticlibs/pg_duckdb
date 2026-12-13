@@ -122,6 +122,11 @@ def test_parallel_worker_error_while_leader_waits_for_lock(pg: Postgres):
     backend a second time. Then the backend crashed when lock_timeout ended
     that wait, or never returned from the deadlock check, which blocked the
     lock manager for all sessions.
+
+    That next scan should not run at all: the query failed already. The
+    backend used to run the Postgres code that other DuckDB threads had
+    queued until DuckDB aborted the query, so the query only reported the
+    error of the worker once the wait for the lock ended.
     """
     pg.create_user("wait_reader", psycopg.sql.SQL("IN ROLE duckdb_group"))
     pg.sql(
@@ -165,12 +170,15 @@ def test_parallel_worker_error_while_leader_waits_for_lock(pg: Postgres):
     )
 
     with pg.cur() as locker, pg.cur() as reader, pg.cur() as killer:
+        # No deadlock check during the test: if the backend is in the wait queue twice, the check never returns and
+        # blocks the server, instead of the backend crashing at the lock timeout
+        reader.sql("SET deadlock_timeout = '60s'")
         reader.sql("SET ROLE wait_reader")
         reader.sql("SET duckdb.force_execution = true")
         # A single scan gets a parallel worker, the backend runs the others itself
         reader.sql("SET max_parallel_workers = 1")
-        # Shorter than deadlock_timeout: without the fix the backend then crashes, instead of blocking the server
-        reader.sql("SET lock_timeout = '500ms'")
+        # Much longer than it takes the worker to fail, so a query that waits for the lock again is noticed
+        reader.sql("SET lock_timeout = '10s'")
         reader.sql(
             "SELECT set_config('test.leader_pid', pg_backend_pid()::text, false)"
         )
@@ -188,22 +196,22 @@ def test_parallel_worker_error_while_leader_waits_for_lock(pg: Postgres):
         for _ in range(5):
             watchdog = threading.Timer(60, terminate_reader)
             watchdog.start()
+            start = time.monotonic()
             try:
                 with pytest.raises(psycopg.Error) as exc_info:
                     reader.sql(query)
             finally:
                 watchdog.cancel()
+            elapsed = time.monotonic() - start
             assert not hung.is_set(), "the query hung"
             # The error must come through pg_duckdb's error handling
             assert "(PGDuckDB/" in str(exc_info.value)
-            assert any(
-                message in str(exc_info.value)
-                for message in (
-                    "error in parallel worker",
-                    "lost connection to parallel worker",
-                    "lock timeout",
-                )
-            )
+            # The query fails with the error of the worker, not with a lock timeout of the backend
+            assert "error in parallel worker" in str(
+                exc_info.value
+            ) or "lost connection to parallel worker" in str(exc_info.value)
+            # It fails when the worker does, without waiting for the lock again
+            assert elapsed < 5, f"the failed query took {elapsed:.1f}s"
         locker.sql("COMMIT")
 
         # The backend still works fine afterwards
